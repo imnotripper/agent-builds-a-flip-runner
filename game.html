@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FLIP RUN — built from one prompt</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; background: #0b0f14; }
+  body {
+    font-family: "DejaVu Sans", "Noto Sans", sans-serif;
+    color: #e8f0e8; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; overflow: hidden;
+  }
+  header { text-align: center; margin-bottom: 14px; }
+  h1 {
+    font-size: 56px; letter-spacing: 6px; font-weight: 900;
+    background: linear-gradient(90deg, #38bdf8, #4ade80, #fbbf24);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { font-size: 22px; color: #8fa3a0; margin-top: 6px; letter-spacing: 2px; }
+  #hud {
+    display: flex; gap: 44px; margin-bottom: 14px;
+    font-size: 30px; font-weight: 700;
+  }
+  #hud span b { color: #fbbf24; }
+  #hud .grav b { color: #38bdf8; }
+  canvas {
+    background: linear-gradient(#0f172a 0%, #1e293b 55%, #312e81 100%);
+    border: 4px solid #1e3a5f; border-radius: 18px;
+    box-shadow: 0 0 60px rgba(56, 189, 248, 0.25);
+  }
+  #overlay {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; text-align: center;
+    background: rgba(11, 15, 20, 0.72); border-radius: 18px;
+  }
+  #wrap { position: relative; }
+  #overlay h2 { font-size: 62px; font-weight: 900; letter-spacing: 3px; }
+  #overlay p { font-size: 26px; color: #cbd5d1; margin-top: 14px; max-width: 700px; }
+  #overlay .key {
+    display: inline-block; margin-top: 26px; padding: 12px 30px;
+    border: 3px solid #38bdf8; border-radius: 12px; color: #38bdf8;
+    font-size: 26px; font-weight: 700;
+  }
+  footer { margin-top: 18px; font-size: 22px; color: #64748b; letter-spacing: 1px; max-width: 1000px; text-align: center; line-height: 1.4; }
+  footer b { color: #38bdf8; }
+  #state { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FLIP RUN</h1>
+  <div class="sub">built from ONE prompt by an AI agent</div>
+</header>
+<div id="hud">
+  <span>BINTANG <b id="stars">0/6</b></span>
+  <span class="grav">GRAVITASI <b id="grav">BAWAH</b></span>
+  <span>WAKTU <b id="time">0.0s</b></span>
+</div>
+<div id="wrap">
+  <canvas id="game" width="880" height="1180"></canvas>
+  <div id="overlay">
+    <h2 id="ov-title">SIAP?</h2>
+    <p id="ov-text">Satu tombol. Satu prompt. Balik gravitasi, kumpulkan 6 bintang, capai portal.</p>
+    <div class="key" id="ov-key">KETUK ATAU TEKAN SPASI UNTUK MAIN</div>
+  </div>
+</div>
+<footer>prompt: <b>"Buatkan game runner satu tombol: karakter lari sendiri, ketuk untuk membalik gravitasi, kumpulkan 6 bintang, hindari duri, dan capai portal."</b> &nbsp;·&nbsp; make.fun</footer>
+<div id="state"></div>
+<script>
+(function () {
+  "use strict";
+  var canvas = document.getElementById("game");
+  var ctx = canvas.getContext("2d");
+  var starsEl = document.getElementById("stars");
+  var gravEl = document.getElementById("grav");
+  var timeEl = document.getElementById("time");
+  var overlay = document.getElementById("overlay");
+  var ovTitle = document.getElementById("ov-title");
+  var ovText = document.getElementById("ov-text");
+  var ovKey = document.getElementById("ov-key");
+  var stateEl = document.getElementById("state");
+
+  var W = 880, H = 1180;
+  var CEIL_Y = 260;                     // hero top y when running on the ceiling
+  var FLOOR_Y = 920;                    // hero bottom y when running on the floor
+  var DT = 1 / 60;                      // fixed step, seconds
+  var GRAV = 4200, SPEED = 180;
+
+  // Level: full-width floor + ceiling, spikes on one surface at a time,
+  // stars placed where the runner stands while on the matching surface.
+  var spikes = [
+    { x: 300, side: "floor" },
+    { x: 480, side: "ceil" },
+    { x: 660, side: "floor" },
+    { x: 800, side: "ceil" }
+  ];
+  var starSpots = [
+    { x: 100, side: "floor" },
+    { x: 320, side: "ceil" },
+    { x: 370, side: "ceil" },
+    { x: 550, side: "floor" },
+    { x: 740, side: "ceil" },
+    { x: 770, side: "ceil" }
+  ];
+  var PORTAL_X = 840;                   // win when the hero's front reaches it
+
+  var params = new URLSearchParams(location.search);
+  var DEMO = params.get("demo") === "1";
+  var FRAME_MS = params.get("frame"); // staged frame: sim to this ms, draw once
+  var FRAME_MODE = FRAME_MS !== null;
+
+  var hero, stars, collected, won, started, elapsed, lastTick, acc, gravDir, checkpoint;
+
+  function starY(side) { return side === "floor" ? 860 : 320; }
+
+  function reset() {
+    hero = { x: 60, y: FLOOR_Y - 56, w: 44, h: 56, vy: 0, onSurface: true };
+    stars = starSpots.map(function (s) { return { x: s.x, y: starY(s.side), side: s.side, taken: false }; });
+    collected = 0;
+    won = false;
+    started = false;
+    elapsed = 0;
+    acc = 0;
+    gravDir = 1;                        // +1 = gravity pulls down (floor), -1 = up (ceiling)
+    checkpoint = 60;
+    lastTick = performance.now();
+    updateHud();
+  }
+
+  function updateHud() {
+    starsEl.textContent = collected + "/6";
+    gravEl.textContent = gravDir === 1 ? "BAWAH" : "ATAS";
+    timeEl.textContent = elapsed.toFixed(1) + "s";
+  }
+
+  function showOverlay(title, text, key) {
+    ovTitle.textContent = title;
+    ovText.textContent = text;
+    ovKey.textContent = key;
+    overlay.style.display = "flex";
+  }
+  function hideOverlay() { overlay.style.display = "none"; }
+
+  function start() {
+    if (won) reset();
+    started = true;
+    hideOverlay();
+    lastTick = performance.now();
+    acc = 0;
+  }
+
+  function flip() {
+    if (!hero.onSurface || won) return;
+    gravDir = -gravDir;
+    hero.onSurface = false;
+    hero.vy = 0;
+    updateHud();
+  }
+
+  function surfaceOf(side) { return side === "floor" ? 1 : -1; }
+
+  // Demo autopilot: flip for a spike on the current surface, or for a star
+  // on the opposite surface — but never flip away from a star on the
+  // current surface that is still ahead within reach.
+  function autopilot() {
+    if (!hero.onSurface) return;
+    var front = hero.x + hero.w;
+    var i, s, sp;
+    var myDir = gravDir;
+    for (i = 0; i < stars.length; i++) {
+      s = stars[i];
+      if (!s.taken && surfaceOf(s.side) === myDir && s.x > front && s.x - front < 140) return;
+    }
+    for (i = 0; i < spikes.length; i++) {
+      sp = spikes[i];
+      if (surfaceOf(sp.side) === myDir && sp.x > front && sp.x - front < 170) { flip(); return; }
+    }
+    for (i = 0; i < stars.length; i++) {
+      s = stars[i];
+      if (!s.taken && surfaceOf(s.side) !== myDir && s.x > front && s.x - front < 170) {
+        var blocked = false;
+        for (var j = 0; j < spikes.length; j++) {
+          var sp2 = spikes[j];
+          if (surfaceOf(sp2.side) !== myDir && sp2.x > front && sp2.x - front < 200) blocked = true;
+        }
+        if (!blocked) { flip(); return; }
+      }
+    }
+  }
+
+  function spikeBox(sp) {
+    // Triangle base 40 px wide, 40 px tall, sitting on its surface.
+    if (sp.side === "floor") return { x: sp.x - 20, y: FLOOR_Y - 40, w: 40, h: 40 };
+    return { x: sp.x - 20, y: CEIL_Y, w: 40, h: 40 };
+  }
+
+  function step() {
+    elapsed += DT;
+    if (DEMO) autopilot();
+    hero.vy += gravDir * GRAV * DT;
+    hero.x += SPEED * DT;
+    hero.y += hero.vy * DT;
+    if (hero.x < 0) hero.x = 0;
+
+    // Landing on the surface gravity pulls toward.
+    if (gravDir === 1 && hero.y + hero.h >= FLOOR_Y) {
+      hero.y = FLOOR_Y - hero.h; hero.vy = 0; hero.onSurface = true;
+    } else if (gravDir === -1 && hero.y <= CEIL_Y) {
+      hero.y = CEIL_Y; hero.vy = 0; hero.onSurface = true;
+    } else if (hero.onSurface) {
+      hero.onSurface = false;
+    }
+
+    // Checkpoint halfway: respawn keeps the stars.
+    if (hero.x > 400 && checkpoint === 60) checkpoint = 400;
+
+    // Stars: box overlap with the hero.
+    for (var i = 0; i < stars.length; i++) {
+      var s = stars[i];
+      if (s.taken) continue;
+      var dx = Math.abs(s.x - (hero.x + hero.w / 2));
+      var dy = Math.abs(s.y - (hero.y + hero.h / 2));
+      if (dx < 46 && dy < 50) { s.taken = true; collected += 1; }
+    }
+
+    // Spikes: overlap with the shrunk spike box.
+    for (var j = 0; j < spikes.length; j++) {
+      var b = spikeBox(spikes[j]);
+      var ox = hero.x + 6 < b.x + b.w && hero.x + hero.w - 6 > b.x;
+      var oy = hero.y + 8 < b.y + b.h && hero.y + hero.h - 4 > b.y;
+      if (ox && oy) {
+        // Hit a spike: respawn at the checkpoint, stars kept.
+        hero.x = checkpoint;
+        hero.y = gravDir === 1 ? FLOOR_Y - hero.h : CEIL_Y;
+        hero.vy = 0; hero.onSurface = true;
+        break;
+      }
+    }
+
+    // Portal: the hero's front reaches it.
+    if (!won && hero.x + hero.w >= PORTAL_X) {
+      won = true;
+      updateHud();
+      showOverlay(collected === 6 ? "MENANG!" : "PORTAL!",
+        collected === 6
+          ? "6/6 bintang + portal — satu prompt bikin semua ini."
+          : "Portal dicapai dengan " + collected + "/6 bintang.",
+        DEMO ? "MAIN LAGI OTOMATIS…" : "TEKAN SPASI UNTUK MAIN LAGI");
+      if (DEMO && !FRAME_MODE) setTimeout(function () { reset(); start(); }, 1600);
+    }
+    updateHud();
+    stateEl.textContent = JSON.stringify({
+      x: Math.round(hero.x), y: Math.round(hero.y),
+      stars: collected, won: won, t: +elapsed.toFixed(2), grav: gravDir
+    });
+  }
+
+  function drawStar(s, now) {
+    var pulse = 15 + Math.sin(now / 180 + s.x) * 2;
+    ctx.fillStyle = "#fbbf24";
+    ctx.beginPath();
+    for (var k = 0; k < 5; k++) {
+      var a = -Math.PI / 2 + k * 2 * Math.PI / 5;
+      var a2 = a + Math.PI / 5;
+      ctx.lineTo(s.x + Math.cos(a) * pulse, s.y + Math.sin(a) * pulse);
+      ctx.lineTo(s.x + Math.cos(a2) * pulse * 0.45, s.y + Math.sin(a2) * pulse * 0.45);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = "#b45309";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  function drawSpike(sp) {
+    ctx.fillStyle = "#e2e8f0";
+    ctx.strokeStyle = "#94a3b8";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    if (sp.side === "floor") {
+      ctx.moveTo(sp.x - 20, FLOOR_Y);
+      ctx.lineTo(sp.x, FLOOR_Y - 40);
+      ctx.lineTo(sp.x + 20, FLOOR_Y);
+    } else {
+      ctx.moveTo(sp.x - 20, CEIL_Y);
+      ctx.lineTo(sp.x, CEIL_Y + 40);
+      ctx.lineTo(sp.x + 20, CEIL_Y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  function draw() {
+    var now = performance.now();
+    // Deep-space backdrop with stars.
+    var sky = ctx.createLinearGradient(0, 0, 0, H);
+    sky.addColorStop(0, "#0f172a");
+    sky.addColorStop(0.55, "#1e293b");
+    sky.addColorStop(1, "#312e81");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(255,255,255,0.75)";
+    for (var i = 0; i < 40; i++) {
+      var sx = (i * 173) % W, sy = (i * 97) % H;
+      var tw = 0.4 + 0.6 * Math.abs(Math.sin(now / 700 + i));
+      ctx.globalAlpha = tw * 0.8;
+      ctx.fillRect(sx, sy, 3, 3);
+    }
+    ctx.globalAlpha = 1;
+    // Neon planet
+    ctx.fillStyle = "#7c3aed";
+    ctx.beginPath(); ctx.arc(700, 150, 58, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(251,191,36,0.8)";
+    ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.ellipse(700, 150, 92, 22, -0.4, 0, Math.PI * 2); ctx.stroke();
+    // Floor + ceiling rails
+    ctx.fillStyle = "#0ea5e9";
+    ctx.fillRect(0, FLOOR_Y, W, 10);
+    ctx.fillStyle = "#1e3a5f";
+    ctx.fillRect(0, FLOOR_Y + 10, W, H - FLOOR_Y - 10);
+    ctx.fillStyle = "#0ea5e9";
+    ctx.fillRect(0, CEIL_Y - 10, W, 10);
+    ctx.fillStyle = "#1e3a5f";
+    ctx.fillRect(0, 0, W, CEIL_Y - 10);
+    // Lane dashes
+    ctx.fillStyle = "rgba(56,189,248,0.35)";
+    for (var dx = 20; dx < W; dx += 70) {
+      ctx.fillRect(dx, FLOOR_Y - 58, 34, 5);
+      ctx.fillRect(dx, CEIL_Y + 53, 34, 5);
+    }
+    // Checkpoint marker at x=400: a small beacon on both rails.
+    ctx.fillStyle = "#4ade80";
+    ctx.fillRect(398, FLOOR_Y - 58, 4, 58);
+    ctx.fillRect(398, CEIL_Y, 4, 58);
+    ctx.font = "900 18px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("CHECKPOINT", 400, FLOOR_Y - 66);
+    // Portal
+    var pg = ctx.createLinearGradient(PORTAL_X - 14, 0, PORTAL_X + 14, 0);    pg.addColorStop(0, "rgba(74,222,128,0)");
+    pg.addColorStop(0.5, "rgba(74,222,128,0.9)");
+    pg.addColorStop(1, "rgba(74,222,128,0)");
+    ctx.fillStyle = pg;
+    ctx.fillRect(PORTAL_X - 14, CEIL_Y + 10, 28, FLOOR_Y - CEIL_Y - 10);
+    ctx.strokeStyle = "#4ade80";
+    ctx.lineWidth = 4;
+    ctx.strokeRect(PORTAL_X - 14, CEIL_Y + 10, 28, FLOOR_Y - CEIL_Y - 10);
+    ctx.fillStyle = "#4ade80";
+    ctx.font = "900 24px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText("PORTAL", PORTAL_X - 24, CEIL_Y - 24);
+    // Spikes + stars
+    spikes.forEach(drawSpike);
+    stars.forEach(function (s) { if (!s.taken) drawStar(s, now); });
+    // Hero: rounded runner, flips upside down with gravity.
+    var hx = hero.x, hy = hero.y;
+    var bob = hero.onSurface && started ? Math.sin(now / 90) * 2 : 0;
+    var flip = gravDir === -1;
+    ctx.save();
+    ctx.translate(hx + 22, hy + 28 + bob);
+    if (flip) ctx.scale(1, -1);
+    ctx.fillStyle = "#38bdf8";                       // body
+    ctx.beginPath(); ctx.roundRect(-16, -12, 32, 38, 8); ctx.fill();
+    ctx.fillStyle = "#f8fafc";                       // face
+    ctx.beginPath(); ctx.arc(0, -16, 15, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#fbbf24";                       // visor
+    ctx.fillRect(-2, -19, 20, 6);
+    ctx.fillStyle = "#0f172a";                       // eyes
+    ctx.beginPath(); ctx.arc(6, -17, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(14, -17, 2.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "#38bdf8";                       // legs
+    ctx.fillRect(-14, 24, 10, 12);
+    ctx.fillRect(4, 24, 10, 12);
+    ctx.restore();
+    // Label
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = "700 20px 'DejaVu Sans', sans-serif";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText("FLIP RUN · make.fun", W - 14, H - 12);
+  }
+
+  function loop(now) {
+    if (started && !won) {
+      acc += now - lastTick;
+      var guard = 0;
+      while (acc >= DT * 1000 && guard < 8) { step(); acc -= DT * 1000; guard += 1; }
+    }
+    lastTick = now;
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener("keydown", function (e) {
+    if (e.key === " " || e.key === "Enter") {
+      if (!started) start(); else flip();
+      e.preventDefault();
+      return;
+    }
+    if (e.key.indexOf("Arrow") === 0) e.preventDefault();
+  });
+  overlay.addEventListener("click", function () { if (!started) start(); else flip(); });
+  canvas.addEventListener("click", function () { if (!started) start(); else flip(); });
+
+  reset();
+  showOverlay("SIAP?", "Satu tombol. Satu prompt. Balik gravitasi, kumpulkan 6 bintang, capai portal.", "KETUK ATAU TEKAN SPASI UNTUK MAIN");
+  if (FRAME_MODE) {
+    // Staged frame: simulate deterministically to FRAME_MS, draw once, stop.
+    var frameMs = parseInt(FRAME_MS, 10) || 0;
+    if (frameMs > 0) { started = true; hideOverlay(); }
+    var steps = Math.round(frameMs / (DT * 1000));
+    for (var s = 0; s < steps; s++) { if (won) break; step(); }
+    updateHud();
+    stateEl.textContent = JSON.stringify({
+      x: Math.round(hero.x), y: Math.round(hero.y),
+      stars: collected, won: won, t: +elapsed.toFixed(2), grav: gravDir
+    }) + "\n";
+    draw();
+  } else {
+    if (DEMO) setTimeout(start, 700);
+    requestAnimationFrame(loop);
+  }
+})();
+</script>
+</body>
+</html>
